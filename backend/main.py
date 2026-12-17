@@ -13,7 +13,9 @@ pending={}
 lock=Lock()
 secret=""
 session=secrets.token_urlsafe(32)
+csrf=secrets.token_urlsafe(32)
 def page(body):
+    body=body.replace('<form method="post"', '<form method="post"').replace('</form>', '<input type="hidden" name="csrf_token" value="'+csrf+'"></form>')
     return HTMLResponse('<meta charset="utf-8"><title>MonitorPrecios MCO</title><h1>MonitorPrecios MCO — local</h1>'+body,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer","Content-Security-Policy":"default-src 'none'; form-action 'self'; frame-ancestors 'none'"})
 def allowed(request):
     return request.cookies.get("local_session")==session and request.headers.get("host")=="127.0.0.1:8765"
@@ -29,11 +31,11 @@ def RedirectResponseWithCookie():
     r=RedirectResponse("/",303,headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
     r.set_cookie("local_session",session,httponly=True,samesite="strict")
     return r
-def post_allowed(request):
-    return allowed(request) and request.headers.get("origin")=="http://127.0.0.1:8765"
+def post_allowed(request, csrf_token):
+    return allowed(request) and secrets.compare_digest(csrf_token,csrf)
 @app.post("/connect")
-def connect(request:Request):
-    if not post_allowed(request): return page("Solicitud no autorizada.")
+def connect(request:Request,csrf_token:str=Form("")):
+    if not post_allowed(request,csrf_token): return page("Solicitud no autorizada.")
     state=secrets.token_urlsafe(32); verifier=secrets.token_urlsafe(64)
     challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
     with lock:
@@ -49,8 +51,8 @@ def token(data):
     keyring.set_password(SERVICE,"tokens",json.dumps(t))
     return t
 @app.post("/finish")
-def finish(request:Request,return_url:str=Form(...)):
-    if not post_allowed(request): return page("Solicitud no autorizada.")
+def finish(request:Request,return_url:str=Form(...),csrf_token:str=Form("")):
+    if not post_allowed(request,csrf_token): return page("Solicitud no autorizada.")
     try:
         u=urlsplit(return_url.strip()); expected=urlsplit(REDIRECT)
         if (u.scheme,u.netloc,u.path)!=(expected.scheme,expected.netloc,expected.path): raise ValueError()
@@ -63,8 +65,8 @@ def finish(request:Request,return_url:str=Form(...)):
     except Exception:
         return page('No se completó la autorización. Inicia un intento nuevo. <a href="/">Volver</a>')
 @app.post("/identity")
-def identity(request:Request):
-    if not post_allowed(request): return page("Solicitud no autorizada.")
+def identity(request:Request,csrf_token:str=Form("")):
+    if not post_allowed(request,csrf_token): return page("Solicitud no autorizada.")
     try:
         with lock:
             t=json.loads(keyring.get_password(SERVICE,"tokens") or "{}")
@@ -80,5 +82,6 @@ if __name__=="__main__":
     if not secret: raise SystemExit("Client Secret requerido")
     url="http://127.0.0.1:8765/?setup="+session
     print("Abre esta dirección solo en tu navegador local:",url)
-    webbrowser.open(url)
+    from threading import Timer
+    Timer(1.5,lambda:webbrowser.open(url)).start()
     uvicorn.run(app,host="127.0.0.1",port=8765,access_log=False)
