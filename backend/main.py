@@ -1,4 +1,4 @@
-import base64, hashlib, secrets, time, json, getpass, webbrowser
+import base64, hashlib, secrets, time, json, getpass, webbrowser, re, math
 from urllib.parse import urlencode, urlsplit, parse_qs
 import httpx, keyring, uvicorn
 from fastapi import FastAPI, Request, Form
@@ -23,7 +23,7 @@ def allowed(request):
 def home(request:Request, setup:str=""):
     if not allowed(request) and not secrets.compare_digest(setup,session):
         return page("Abre la dirección que aparece al iniciar el programa.")
-    r=page('<p>Usa únicamente una cuenta de prueba.</p><form method="post" action="/connect"><button>Conectar Mercado Libre</button></form><form method="post" action="/identity"><button>Consultar cuenta conectada</button></form>')
+    r=page('<p>Usa únicamente una cuenta de prueba.</p><form method="post" action="/connect"><button>Conectar Mercado Libre</button></form><form method="post" action="/identity"><button>Consultar cuenta conectada</button></form><hr><h2>Consultar precio de una publicación</h2><p>Ingresa un ID MCO o un enlace individual de Mercado Libre Colombia.</p><form method="post" action="/price"><input name="publication" required maxlength="2048" autocomplete="off" placeholder="MCO123456789"><button>Consultar precio real</button></form>')
     r.set_cookie("local_session",session,httponly=True,samesite="strict")
     if setup: return RedirectResponseWithCookie()
     return r
@@ -77,6 +77,71 @@ def identity(request:Request,csrf_token:str=Form("")):
         return page("Cuenta conectada: "+escape(str(data.get("nickname","")))+" — ID "+escape(str(data.get("id","")))+' <a href="/">Volver</a>')
     except Exception:
         return page('No se pudo consultar la cuenta. Comprueba la conexión o vuelve a autorizar. <a href="/">Volver</a>')
+
+def publication_id(value):
+    value=value.strip()
+    match=re.fullmatch(r"MCO-?(\d{5,20})",value,re.I)
+    if match: return "MCO"+match.group(1)
+    try:
+        u=urlsplit(value)
+        host=u.hostname or ""
+        if u.scheme!="https" or not (host=="mercadolibre.com.co" or host.endswith(".mercadolibre.com.co")): return None
+        for part in (u.query,u.fragment):
+            wid=parse_qs(part).get("wid",[""])[0]
+            match=re.fullmatch(r"MCO-?(\d{5,20})",wid,re.I)
+            if match: return "MCO"+match.group(1)
+        match=re.search(r"(?:^|/)MCO-(\d{5,20})(?:-|/|$)",u.path,re.I)
+        if match: return "MCO"+match.group(1)
+    except ValueError:
+        pass
+    return None
+
+def read_price(item_id):
+    # Only read the official listing and marketplace sale-price endpoints.
+    with lock:
+        t=json.loads(keyring.get_password(SERVICE,"tokens") or "{}")
+        if not t.get("refresh_token"): raise ValueError("No hay autorización guardada")
+        if time.time()+60>=t.get("expires_at",0):
+            t=token(dict(grant_type="refresh_token",refresh_token=t["refresh_token"]))
+        def fetch(path):
+            nonlocal t
+            r=httpx.get("https://api.mercadolibre.com"+path,headers={"Authorization":"Bearer "+t["access_token"]},timeout=20,follow_redirects=False)
+            if r.status_code==401:
+                t=token(dict(grant_type="refresh_token",refresh_token=t["refresh_token"]))
+                r=httpx.get("https://api.mercadolibre.com"+path,headers={"Authorization":"Bearer "+t["access_token"]},timeout=20,follow_redirects=False)
+            r.raise_for_status()
+            return r.json()
+        item=fetch("/items/"+item_id)
+        if item.get("id")!=item_id or item.get("site_id","MCO")!="MCO":
+            raise ValueError("Publicación no corresponde al ID solicitado")
+        price=fetch("/items/"+item_id+"/sale_price?context=channel_marketplace")
+    amount=price.get("amount")
+    if isinstance(amount,bool) or not isinstance(amount,(int,float)) or not math.isfinite(amount) or amount<0 or price.get("currency_id")!="COP":
+        raise ValueError("No se obtuvo un precio COP válido")
+    return item,price
+
+def cop(value):
+    if isinstance(value,bool) or not isinstance(value,(int,float)) or not math.isfinite(value) or value<0:
+        return "No disponible"
+    return "$ "+format(value,",.2f").replace(",","X").replace(".",",").replace("X",".")+" COP"
+
+@app.post("/price")
+def price_lookup(request:Request,publication:str=Form(...),csrf_token:str=Form("")):
+    if not post_allowed(request,csrf_token): return page("Solicitud no autorizada.")
+    item_id=publication_id(publication) if len(publication)<=2048 else None
+    back=' <p><a href="/">Volver</a></p>'
+    if not item_id:
+        return page("ID inválido. Usa un ID de publicación MCO o enlace individual; las páginas de catálogo necesitan el ID de la publicación."+back)
+    try:
+        item,price=read_price(item_id)
+        return page("<h2>Precio real de Mercado Libre</h2><p><strong>"+escape(str(item.get("title",item_id)))+"</strong></p><p>Publicación: "+escape(item_id)+"</p><p>Vendedor ID: "+escape(str(item.get("seller_id","No disponible")))+"</p><p>Estado: "+escape(str(item.get("status","No disponible")))+"</p><p><strong>Precio de venta: "+escape(cop(price["amount"]))+"</strong></p><p>Precio regular: "+escape(cop(price.get("regular_amount")))+"</p><p>Contexto marketplace; no incluye necesariamente envío o beneficios personalizados.</p>"+back)
+    except httpx.HTTPStatusError as e:
+        status=e.response.status_code
+        messages={400:"Solicitud rechazada por Mercado Libre.",401:"Autorización inválida. Vuelve a conectar la cuenta.",403:"Mercado Libre no autorizó el acceso a este recurso.",404:"Publicación o precio no disponible.",429:"Límite de consultas alcanzado. Espera antes de reintentar."}
+        return page("HTTP "+str(status)+" — "+messages.get(status,"La API no pudo completar la consulta.")+back)
+    except Exception:
+        return page("No se obtuvo un precio válido. Verifica la conexión y la autorización."+back)
+
 if __name__=="__main__":
     secret=getpass.getpass("Client Secret (no se muestra): ").strip()
     if not secret: raise SystemExit("Client Secret requerido")
