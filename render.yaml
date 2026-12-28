@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: monitorprecios-mco
+    runtime: node
+    plan: 0.5c-512mb
+    region: oregon
+    rootDir: backend/node
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ML_APP_ID
+        value: "3391562909400443"
+      - key: PUBLIC_URL
+        sync: false
+      - key: ML_CLIENT_SECRET
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: WEBHOOK_SECRET
+        sync: false
+      - key: TOKEN_ENCRYPTION_KEY
+        generateValue: true
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        fromDatabase:
+          name: monitorprecios-mco-db
+          property: connectionString
+databases:
+  - name: monitorprecios-mco-db
+    plan: basic-256mb
+    region: oregon
+    ipAllowList: []
