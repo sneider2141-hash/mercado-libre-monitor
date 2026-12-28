@@ -138,7 +138,29 @@ def price_lookup(request:Request,publication:str=Form(...),csrf_token:str=Form("
     except httpx.HTTPStatusError as e:
         status=e.response.status_code
         messages={400:"Solicitud rechazada por Mercado Libre.",401:"Autorización inválida. Vuelve a conectar la cuenta.",403:"Mercado Libre no autorizó el acceso a este recurso.",404:"Publicación o precio no disponible.",429:"Límite de consultas alcanzado. Espera antes de reintentar."}
-        return page("HTTP "+str(status)+" — "+messages.get(status,"La API no pudo completar la consulta.")+back)
+        # Show the exact failed read stage plus non-secret machine-readable error codes.
+        path=e.request.url.path
+        if path=="/oauth/token":
+            stage="Renovación de autorización (OAuth)"
+        elif path=="/items/"+item_id+"/sale_price":
+            stage="Precio de venta (/sale_price)"
+        elif path=="/items/"+item_id:
+            stage="Datos de la publicación (/items)"
+        else:
+            stage="Solicitud a Mercado Libre"
+        codes=[]
+        try:
+            payload=e.response.json()
+            for field in ("code","error","blocked_by"):
+                val=payload.get(field) if isinstance(payload,dict) else None
+                if isinstance(val,str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}",val):
+                    codes.append(field+": "+val)
+        except Exception:
+            pass
+        detail="<p>ID detectado: <strong>"+escape(item_id)+"</strong></p><p>Etapa: <strong>"+escape(stage)+"</strong></p>"
+        if codes: detail+="<p>Diagnóstico de API: "+escape(" / ".join(codes))+"</p>"
+        if status==403: detail+="<p>Revisa el permiso de lectura de Publicación y sincronización y prueba una publicación propia. No se intentarán rutas alternativas para eludir restricciones.</p>"
+        return page("<h2>HTTP "+str(status)+" — "+messages.get(status,"La API no pudo completar la consulta.")+"</h2>"+detail+back)
     except Exception:
         return page("No se obtuvo un precio válido. Verifica la conexión y la autorización."+back)
 
