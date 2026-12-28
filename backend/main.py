@@ -23,7 +23,7 @@ def allowed(request):
 def home(request:Request, setup:str=""):
     if not allowed(request) and not secrets.compare_digest(setup,session):
         return page("Abre la dirección que aparece al iniciar el programa.")
-    r=page('<p>Usa únicamente una cuenta de prueba.</p><form method="post" action="/connect"><button>Conectar Mercado Libre</button></form><form method="post" action="/identity"><button>Consultar cuenta conectada</button></form><hr><h2>Consultar precio de una publicación</h2><p>Ingresa un ID MCO o un enlace individual de Mercado Libre Colombia.</p><form method="post" action="/price"><input name="publication" required maxlength="2048" autocomplete="off" placeholder="MCO123456789"><button>Consultar precio real</button></form>')
+    r=page('<p>Usa únicamente una cuenta de prueba.</p><form method="post" action="/connect"><button>Conectar Mercado Libre</button></form><form method="post" action="/identity"><button>Consultar cuenta conectada</button></form><hr><h2>Consultar precio de una publicación</h2><p>Ingresa un ID MCO o un enlace individual de Mercado Libre Colombia.</p><form method="post" action="/price"><input name="publication" required maxlength="2048" autocomplete="off" placeholder="MCO123456789"><button name="mode" value="price_only">Consultar solo precio (API oficial)</button> <button name="mode" value="full">Consultar datos y precio</button></form>')
     r.set_cookie("local_session",session,httponly=True,samesite="strict")
     if setup: return RedirectResponseWithCookie()
     return r
@@ -96,7 +96,7 @@ def publication_id(value):
         pass
     return None
 
-def read_price(item_id):
+def read_price(item_id,only_price=False):
     # Only read the official listing and marketplace sale-price endpoints.
     with lock:
         t=json.loads(keyring.get_password(SERVICE,"tokens") or "{}")
@@ -111,9 +111,11 @@ def read_price(item_id):
                 r=httpx.get("https://api.mercadolibre.com"+path,headers={"Authorization":"Bearer "+t["access_token"]},timeout=20,follow_redirects=False)
             r.raise_for_status()
             return r.json()
-        item=fetch("/items/"+item_id)
-        if item.get("id")!=item_id or item.get("site_id","MCO")!="MCO":
-            raise ValueError("Publicación no corresponde al ID solicitado")
+        item={}
+        if not only_price:
+            item=fetch("/items/"+item_id)
+            if item.get("id")!=item_id or item.get("site_id","MCO")!="MCO":
+                raise ValueError("Publicación no corresponde al ID solicitado")
         price=fetch("/items/"+item_id+"/sale_price?context=channel_marketplace")
     amount=price.get("amount")
     if isinstance(amount,bool) or not isinstance(amount,(int,float)) or not math.isfinite(amount) or amount<0 or price.get("currency_id")!="COP":
@@ -126,14 +128,17 @@ def cop(value):
     return "$ "+format(value,",.2f").replace(",","X").replace(".",",").replace("X",".")+" COP"
 
 @app.post("/price")
-def price_lookup(request:Request,publication:str=Form(...),csrf_token:str=Form("")):
+def price_lookup(request:Request,publication:str=Form(...),csrf_token:str=Form(""),mode:str=Form("full")):
     if not post_allowed(request,csrf_token): return page("Solicitud no autorizada.")
     item_id=publication_id(publication) if len(publication)<=2048 else None
     back=' <p><a href="/">Volver</a></p>'
     if not item_id:
         return page("ID inválido. Usa un ID de publicación MCO o enlace individual; las páginas de catálogo necesitan el ID de la publicación."+back)
     try:
-        item,price=read_price(item_id)
+        if mode not in ("price_only","full"): return page("Modo inválido."+back)
+        item,price=read_price(item_id,only_price=(mode=="price_only"))
+        if mode=="price_only":
+            return page("<h2>Precio de venta de Mercado Libre</h2><p>Publicación: "+escape(item_id)+"</p><p><strong>Precio: "+escape(cop(price["amount"]))+"</strong></p><p>Precio regular: "+escape(cop(price.get("regular_amount")))+"</p><p>Fuente: API oficial sale_price (contexto marketplace). Sin datos privados de vendedor ni promociones; no incluye necesariamente envío.</p>"+back)
         return page("<h2>Precio real de Mercado Libre</h2><p><strong>"+escape(str(item.get("title",item_id)))+"</strong></p><p>Publicación: "+escape(item_id)+"</p><p>Vendedor ID: "+escape(str(item.get("seller_id","No disponible")))+"</p><p>Estado: "+escape(str(item.get("status","No disponible")))+"</p><p><strong>Precio de venta: "+escape(cop(price["amount"]))+"</strong></p><p>Precio regular: "+escape(cop(price.get("regular_amount")))+"</p><p>Contexto marketplace; no incluye necesariamente envío o beneficios personalizados.</p>"+back)
     except httpx.HTTPStatusError as e:
         status=e.response.status_code
@@ -159,7 +164,7 @@ def price_lookup(request:Request,publication:str=Form(...),csrf_token:str=Form("
             pass
         detail="<p>ID detectado: <strong>"+escape(item_id)+"</strong></p><p>Etapa: <strong>"+escape(stage)+"</strong></p>"
         if codes: detail+="<p>Diagnóstico de API: "+escape(" / ".join(codes))+"</p>"
-        if status==403: detail+="<p>Revisa el permiso de lectura de Publicación y sincronización y prueba una publicación propia. No se intentarán rutas alternativas para eludir restricciones.</p>"
+        if status==403: detail+="<p>Revisa el permiso de lectura de Publicación y sincronización y prueba una publicación propia. Si el recurso solicita permisos adicionales, respeta la restricción.</p>"
         return page("<h2>HTTP "+str(status)+" — "+messages.get(status,"La API no pudo completar la consulta.")+"</h2>"+detail+back)
     except Exception:
         return page("No se obtuvo un precio válido. Verifica la conexión y la autorización."+back)
